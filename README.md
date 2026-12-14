@@ -17,7 +17,7 @@ exports preserve the mesh, field values and sparse equations. A separate
 standard-library reader recomputes the stored forward residual; the richer CLI
 artifact also carries its adjoint and parameter derivatives.
 
-[Follow this edit and inspect the data](docs/presentation/README.md) · [Reopen the evidence bundle](docs/presentation/field-evidence.zip) · [Current desktop workspace](docs/presentation/workspace-current.png) · [Phone workspace](docs/presentation/workspace-mobile.png)
+[Check a design](#check-a-design) · [Follow this edit and inspect the data](docs/presentation/README.md) · [Reopen the evidence bundle](docs/presentation/field-evidence.zip) · [Current desktop workspace](docs/presentation/workspace-current.png) · [Phone workspace](docs/presentation/workspace-mobile.png)
 
 <details><summary>Earlier field-editor capture</summary>
 
@@ -70,9 +70,50 @@ solvetide verify result.json
 python solvetide/checker.py result.json
 ```
 
-Every exported CLI result includes actual CSR equations, forward and adjoint vectors, discrete derivatives, mesh/constraint identities, tolerances and a content digest. The checker recomputes residuals and the adjoint contraction with standard-library arithmetic. It checks the stored discrete problem, not the continuous physical system. It does not certify physical truth or a solution-error enclosure. Existing output paths refuse overwriting.
+## Check a design
 
-Exports are staged beside the destination and published exclusively after writing, so an ordinary write failure permits a retry at the same path. The destination filesystem must support hard links. A forced termination may leave a temporary staging file; inspect the destination before retrying.
+**Does the field match your design?** These two saved heat problems differ
+only in their top-right conductivity contrast. Both satisfy their own equations. Try the same
+[design file](examples/heat-design.json) against each from the repository root
+using the installed development version.
+
+```sh
+solvetide verify examples/results-v0.1.0/heat-contrast-2.0.json --expect examples/heat-design.json --portable
+solvetide verify examples/results-v0.1.0/heat-contrast-2.1.json --expect examples/heat-design.json --portable
+```
+
+The archived examples use `--portable` because finite-element assembly can
+round differently across machines. The default check requires exact agreement.
+Portable mode reports each section with numerical differences and requires the
+saved hashes to match the original arrays.
+
+The first result passes for **156 free degrees of freedom**. The second returns
+**3**. Its `stored_status` still reads `checked`, but `reassembly.mismatches`
+identifies `input.parameters.contrast`, `equations.A` and the affected identities
+and derivatives. The second field belongs to the **2.1** edit.
+
+| What you have | What to run | What you learn |
+| --- | --- | --- |
+| A CLI export and your own complete inputs | `solvetide verify result.json --expect design.json` | Do the saved equations, field, objective and gradient fit those inputs? |
+| A CLI export alone | `solvetide verify result.json --reassemble` | Do those quantities fit the design declared in the file? |
+| Only Python and the [standalone reader](solvetide/checker.py) | `python checker.py result.json` | Do the stored residuals and adjoint contractions pass? This is also the default `solvetide verify` check. |
+
+Both rebuild options repeat the arithmetic check and assemble the discrete
+problem without another solve. Neither establishes authorship, bounds solution
+error or validates the physical model. The [API guide](docs/api.md#verify-a-saved-design)
+details the tolerance and compatibility limits. Studio exports have a separate
+[forward-only reader](docs/presentation/README.md).
+
+Read the top-level `status` first. Exit **0** means checked, **3** means rejected
+and **2** means invalid input. For a mismatch, check the original input file,
+target, package versions and selected run before comparing edits. Keep a copy
+of your intended inputs separate from the result.
+
+Existing outputs are never overwritten. A complete result is staged beside the
+destination and published by hard link. Large exports switch to compact JSON
+to fit the 32 MiB reader limit. If they still exceed it, reduce the mesh size
+or keep the solve in memory. An ordinary write failure permits a retry.
+A forced termination may leave a staging file.
 
 ## What is implemented
 
