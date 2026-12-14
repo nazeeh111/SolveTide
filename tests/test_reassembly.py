@@ -22,8 +22,14 @@ FIXTURES = Path(__file__).parents[1] / "examples/results-v0.1.0"
 def test_reassemble_historical_results(name, capsys):
     path = FIXTURES / (name + ".json")
     before = path.read_bytes()
-    assert main(["verify", str(path), "--reassemble"]) == 0
+    assert main(["verify", str(path), "--portable"]) == 0
     checked = json.loads(capsys.readouterr().out)
+    assert checked["reassembly"]["mode"] == "portable"
+    changes = checked["reassembly"]["numeric_differences"]
+    assert all(row["accepted"] for row in changes.values())
+    assert main(["verify", str(path), "--reassemble"]) == (3 if changes else 0)
+    strict = json.loads(capsys.readouterr().out)
+    assert strict["reassembly"]["mode"] == "exact"
     assert checked["status"] == "checked"
     assert checked["reassembly"]["matches"] is True
     assert path.read_bytes() == before
@@ -81,7 +87,7 @@ def test_check_goes_beyond_arithmetic_and_digest(field, tmp_path, capsys):
     assert verify(doc)["status"] == "checked"  # explicit original scope
     path = tmp_path / "changed.json"
     path.write_text(json.dumps(doc))
-    assert main(["verify", str(path), "--reassemble"]) == 3
+    assert main(["verify", str(path), "--portable"]) == 3
     rejected = json.loads(capsys.readouterr().out)
     assert rejected["status"] == "rejected"
     assert rejected["reassembly"]["mismatches"]
@@ -135,11 +141,11 @@ def test_caller_design_distinguishes_two_genuine_results(capsys):
     first = FIXTURES / "heat-contrast-2.0.json"
     other = FIXTURES / "heat-contrast-2.1.json"
     before = expected.read_bytes()
-    assert main(["verify", str(first), "--expect", str(expected)]) == 0
+    assert main(["verify", str(first), "--expect", str(expected), "--portable"]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert checked["reassembly"]["source"] == "expected"
     assert checked["reassembly"]["free_dofs"] == 156
-    assert main(["verify", str(other), "--expect", str(expected)]) == 3
+    assert main(["verify", str(other), "--expect", str(expected), "--portable"]) == 3
     rejected = json.loads(capsys.readouterr().out)
     assert rejected["stored_status"] == "checked"
     assert "input.parameters.contrast" in rejected["reassembly"]["mismatches"]
@@ -151,7 +157,7 @@ def test_reassembly_cannot_rescue_a_bad_contraction():
     doc = load(FIXTURES / "heat-contrast-2.0.json")
     doc["gradient"]["contrast"] += 1
     doc["content_sha256"] = digest(doc)
-    report = verify_design(doc)
+    report = verify_design(doc, portable=True)
     assert report["reassembly"]["matches"]
     assert not report["gradient_algebra_matches"]
     assert report["stored_status"] == report["status"] == "rejected"
@@ -235,3 +241,92 @@ def test_boolean_schema_version_cannot_claim_v1():
     document["content_sha256"] = digest(document)
     with pytest.raises(ValueError, match="unsupported artifact"):
         verify_design(document)
+
+
+def test_different_gradients_can_share_objective_and_adjoint_identity():
+    runtime = Runtime(SolverConfig(strategy="direct"))
+    previous = assemble("heat", 4, {"source": 0.0})
+    edited = assemble("heat", 4, {"source": 1.0})
+    old = runtime.solve(previous)
+    current = runtime.solve(edited)
+    stale = runtime.gradient(previous, old, target=-current.x)
+    fresh = runtime.gradient(edited, current, target=0.0)
+    assert stale.objective == fresh.objective and stale.adjoint.identity == fresh.adjoint.identity
+    assert stale.gradient["material"] != fresh.gradient["material"]
+    with pytest.raises(ValueError, match="contractions"):
+        bundle(edited, current, stale, runtime.config, 0.0)
+    valid = bundle(edited, current, fresh, runtime.config, 0.0)
+    assert verify_design(valid)["status"] == "checked"
+
+
+@pytest.mark.parametrize(
+    "key,bad",
+    [
+        ("family", "unsupported"),
+        ("boundary", "unknown"),
+        ("n", 1),
+        ("target", [0.0]),
+    ],
+)
+def test_expected_design_cannot_hide_invalid_declarations(key, bad, tmp_path, capsys):
+    doc = load(FIXTURES / "heat-contrast-2.0.json")
+    doc["input"][key] = bad
+    doc["content_sha256"] = digest(doc)
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps(doc))
+    for options in (["--reassemble"], ["--expect", str(FIXTURES.parent / "heat-design.json")]):
+        assert main(["verify", str(path), *options]) == 2
+        assert json.loads(capsys.readouterr().err)["status"] == "invalid"
+
+
+@pytest.mark.parametrize("array", ["A", "b"])
+def test_portable_still_binds_saved_bytes_exactly(array):
+    system = assemble("heat", 4)
+    runtime = Runtime(SolverConfig(strategy="direct"))
+    forward = runtime.solve(system)
+    doc = bundle(system, forward, runtime.gradient(system, forward), runtime.config)
+    entries = doc["equations"][array]
+    if array == "A":
+        entries = entries["data"]
+    entries[0] = float(np.nextafter(entries[0], np.inf))
+    doc["content_sha256"] = digest(doc)
+    report = verify_design(doc, portable=True)
+    assert report["status"] == "rejected"
+    assert "assembly_identity" in report["reassembly"]["mismatches"]
+    assert "identity" in report["reassembly"]["mismatches"]
+
+
+def test_portable_accepts_only_small_roundoff_in_the_rebuilt_operator(monkeypatch):
+    from dataclasses import replace
+
+    from solvetide import artifacts
+
+    system = assemble("heat", 4)
+    runtime = Runtime(SolverConfig(strategy="direct"))
+    forward = runtime.solve(system)
+    doc = bundle(system, forward, runtime.gradient(system, forward), runtime.config)
+    native = artifacts._assemble
+
+    def other_order(*args, **kwargs):
+        assembled = native(*args, **kwargs)
+        operator = assembled.A.copy()
+        operator.data[0] += steps * np.spacing(operator.data[0])
+        return replace(assembled, A=operator)
+
+    monkeypatch.setattr(artifacts, "_assemble", other_order)
+    for steps in (1, 16):
+        assert verify_design(doc)["status"] == "rejected"
+        report = verify_design(doc, portable=True)
+        assert report["status"] == ("checked" if steps == 1 else "rejected")
+        difference = report["reassembly"]["numeric_differences"]["equations.A"]
+        assert difference["entries"] == 1
+        assert difference["accepted"] == (steps == 1)
+
+
+@pytest.mark.parametrize("name", ["forward", "adjoint", "assembly_identity"])
+def test_missing_report_maps_raise_clear_diagnostics(name):
+    doc = load(FIXTURES / "heat-contrast-2.0.json")
+    doc[name] = None
+    doc["content_sha256"] = digest(doc)
+    with pytest.raises(TypeError, match=name):
+        verify_design(doc, expected=load(FIXTURES.parent / "heat-design.json"))

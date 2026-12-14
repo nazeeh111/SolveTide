@@ -9,9 +9,10 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csr_matrix
 
-from . import SolverConfig, __version__, assemble
-from .assembly import DEFAULT_PARAMETERS
+from . import SolverConfig, __version__
+from .assembly import DEFAULT_PARAMETERS, _assemble, _hash
 from .checker import MAX_JSON_BYTES, digest, finite, residual_limit, verify
 from .runtime import _identities
 
@@ -80,6 +81,15 @@ def bundle(system, forward, gradient, config, target=None):
         or gradient.objective != objective
     ):
         raise ValueError("solve pair does not match the current design and objective target")
+    # Different fields and targets may yield the same objective and adjoint RHS.
+    # Bind each reported derivative to this field before returning a document.
+    with np.errstate(over="ignore", invalid="ignore"):
+        current = {
+            name: finite(float(np.dot(gradient.adjoint.x, db - da @ forward.x)))
+            for name, (da, db) in system.derivatives.items()
+        }
+    if gradient.gradient != current:
+        raise ValueError("gradient does not match current field and derivative contractions")
     doc = {
         "schema_version": 1,
         "artifact": "solvetide-discrete-result",
@@ -95,7 +105,7 @@ def bundle(system, forward, gradient, config, target=None):
         "assembly_identity": dict(system.identity),
         "acceptance": {"rtol": config.rtol, "atol": config.atol},
         "objective": objective,
-        "gradient": dict(gradient.gradient),
+        "gradient": current,
         "forward": forward.summary(),
         "adjoint": gradient.adjoint.summary(),
         "mesh": _mesh(system),
@@ -137,19 +147,90 @@ def _design(value):
     }
 
 
-def verify_design(document, *, expected=None):
-    """Check arithmetic and the v1 design, optionally against independent inputs.
+def _build(design, load_scales=None):
+    system = _assemble(
+        design["family"],
+        design["n"],
+        design["parameters"],
+        design["boundary"],
+        load_scales=load_scales,
+    )
+    if isinstance(design["target"], list) and len(design["target"]) != system.ndofs:
+        raise ValueError("target must be scalar or match the free-DOF field")
+    return system
 
-    Reassembly uses the installed P1 implementation. This neither solves again
-    nor establishes the validity of its physical assumptions.
+
+# Compatibility budget for the supported P1 assembler. No absolute floor.
+PORTABLE_SPACINGS = 8
+
+
+def _compare_equation(name, actual, rebuilt, load_scale, mismatches, differences):
+    """Only numerical entries may vary. Sparse indices and shapes stay exact."""
+    if actual == rebuilt:
+        return
+    if (
+        not isinstance(actual, dict)
+        or actual.keys() != rebuilt.keys()
+        or actual["A"].keys() != rebuilt["A"].keys()
+        or any(actual["A"][k] != rebuilt["A"][k] for k in ("shape", "indices", "indptr"))
+    ):
+        mismatches.append(name)
+        return
+    for key, saved, reference in (
+        ("A", actual["A"]["data"], rebuilt["A"]["data"]),
+        ("b", actual["b"], rebuilt["b"]),
+    ):
+        if saved == reference:
+            continue
+        path = name + "." + key
+        if load_scale is None:
+            mismatches.append(path)
+            continue
+        scale = np.abs(reference) if key == "A" else load_scale
+        delta = np.abs(np.asarray(saved, dtype=np.float64) - reference)
+        unit = np.spacing(scale)
+        with np.errstate(over="ignore"):
+            ratio = float(np.max(delta / unit))
+        accepted = bool(np.all((delta == 0) | ((scale > 0) & (delta <= PORTABLE_SPACINGS * unit))))
+        differences[path] = {
+            "entries": int(np.count_nonzero(delta)),
+            "max_abs": float(np.max(delta)),
+            "max_spacings": ratio if np.isfinite(ratio) else None,
+            "accepted": accepted,
+        }
+        if not accepted:
+            mismatches.append(path)
+
+
+def _stored_system(eq):
+    # verify() already checked canonical CSR structure and every numeric entry.
+    a = eq["A"]
+    operator = csr_matrix(
+        (a["data"], a["indices"], a["indptr"]), shape=a["shape"], dtype=np.float64
+    )
+    return operator, np.asarray(eq["b"], dtype=np.float64)
+
+
+def verify_design(document, *, expected=None, portable=False):
+    """Recheck arithmetic, saved identities and the optionally independent design.
+
+    Exact by default. Explicit portable mode admits bounded assembly differences
+    without relaxing the stored residual checks or accepting a new design.
     """
+    if type(portable) is not bool:
+        raise TypeError("portable must be a boolean")
     report = verify(document)
+    for key in ("forward", "adjoint", "identity", "assembly_identity", "mesh"):
+        if not isinstance(document[key], dict):
+            raise TypeError(f"{key} must be a map")
     declared = _design(document["input"])
     design = declared if expected is None else _design(expected)
-    system = assemble(design["family"], design["n"], design["parameters"], design["boundary"])
+    if declared != design:
+        _build(declared)  # A valid external spec cannot hide malformed saved inputs.
+    scales = {} if portable else None
+    system = _build(design, scales)
     target = design["target"]
-    if isinstance(target, list) and len(target) != system.ndofs:
-        raise ValueError("target must be scalar or match the free-DOF field")
+    differences = {}
 
     eq = document["equations"]
     mismatches = []
@@ -164,26 +245,51 @@ def verify_design(document, *, expected=None):
         compare(
             "input.parameters." + name, declared["parameters"][name], design["parameters"][name]
         )
-    compare("assembly_identity", document["assembly_identity"], dict(system.identity))
+    assembly_id = dict(system.identity)
+    if portable:
+        operator, rhs = _stored_system(eq)
+        # Hash the archived arrays themselves. A nearby rebuilt operator
+        # must never validate stale identities from different saved bytes.
+        assembly_id["operator"] = _hash(
+            operator.shape, operator.indptr, operator.indices, operator.data
+        )
+        assembly_id["rhs"] = _hash(rhs)
+    compare("assembly_identity", document["assembly_identity"], assembly_id)
     # Preserve the distinction between integer indices, floats and JSON booleans.
     mesh = document["mesh"]
-    if not isinstance(mesh, dict):
-        raise TypeError("mesh must be a map")
     rebuilt_mesh = _mesh(system)
     compare("mesh", mesh.keys(), rebuilt_mesh.keys())
     for name, array in rebuilt_mesh.items():
         compare("mesh." + name, json.dumps(mesh.get(name)), json.dumps(array))
-    compare("equations.A", eq["A"], matrix(system.A))
-    compare("equations.b", eq["b"], system.b.tolist())
+    primary = {"A": matrix(system.A), "b": system.b.tolist()}
+    stored = {"A": eq["A"], "b": eq["b"]}
+    _compare_equation(
+        "equations",
+        stored,
+        primary,
+        scales["primary"] if portable else None,
+        mismatches,
+        differences,
+    )
     derivatives = eq["derivatives"]
     compare("equations.derivatives", derivatives.keys(), system.derivatives.keys())
     for name, pair in _derivatives(system).items():
-        compare("equations.derivatives." + name, derivatives.get(name), pair)
+        _compare_equation(
+            "equations.derivatives." + name,
+            derivatives.get(name),
+            pair,
+            scales[name] if portable else None,
+            mismatches,
+            differences,
+        )
 
     if len(eq["x"]) != system.ndofs:
         mismatches.append("equations.x")
     else:
         objective, dj, primal_id, adjoint_id = _bindings(system, eq["x"], target)
+        if portable:
+            primal_id = _identities(system, operator, rhs)
+            adjoint_id = _identities(system, operator, dj)
         compare("objective", finite(document["objective"]), objective)
         compare("equations.dJdx", eq["dJdx"], dj.tolist())
         if not isinstance(document["field"], list):
@@ -215,6 +321,9 @@ def verify_design(document, *, expected=None):
         "status": "checked" if report["status"] == "checked" and not mismatches else "rejected",
         "reassembly": {
             "source": "declared" if expected is None else "expected",
+            "mode": "portable" if portable else "exact",
+            "spacing_limit": PORTABLE_SPACINGS if portable else 0,
+            "numeric_differences": differences,
             "matches": not mismatches,
             "mismatches": mismatches,
             "free_dofs": system.ndofs,

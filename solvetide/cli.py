@@ -33,6 +33,9 @@ def main(argv=None):
     v.add_argument("--reassemble", action="store_true", help="rebuild from the result's declared design")
     v.add_argument("--expect", metavar="DESIGN.json",
                    help="rebuild from an independent design with family, n, boundary, parameters and target")
+    v.add_argument("--portable", action="store_true",
+                   help="reassemble allowing 8 local binary64 spacings for coefficients and load sums. "
+                        "Report differences. Stored identities must still match exactly.")
     u=sub.add_parser('studio',help='open the loopback field editor');u.add_argument('--port',type=int,default=8765)
     a=p.parse_args(argv)
     try:
@@ -45,9 +48,9 @@ def main(argv=None):
                 expected = load(a.expect)
                 if not isinstance(expected, dict):
                     raise ValueError("expected design must be a JSON object")
-                report = verify_design(document, expected=expected)
-            elif a.reassemble:
-                report = verify_design(document)
+                report = verify_design(document, expected=expected, portable=a.portable)
+            elif a.reassemble or a.portable:
+                report = verify_design(document, portable=a.portable)
             else:
                 report = verify(document)
             print(json.dumps(report, indent=2, allow_nan=False))

@@ -78,9 +78,14 @@ only in their top-right conductivity contrast. Both satisfy their own equations.
 using the installed development version.
 
 ```sh
-solvetide verify examples/results-v0.1.0/heat-contrast-2.0.json --expect examples/heat-design.json
-solvetide verify examples/results-v0.1.0/heat-contrast-2.1.json --expect examples/heat-design.json
+solvetide verify examples/results-v0.1.0/heat-contrast-2.0.json --expect examples/heat-design.json --portable
+solvetide verify examples/results-v0.1.0/heat-contrast-2.1.json --expect examples/heat-design.json --portable
 ```
+
+The archived examples use `--portable` because finite-element assembly can
+round differently across machines. The default check requires exact agreement.
+Portable mode reports each section with numerical differences and requires the
+saved hashes to match the original arrays.
 
 The first result passes for **156 free degrees of freedom**. The second returns
 **3**. Its `stored_status` still reads `checked`, but `reassembly.mismatches`

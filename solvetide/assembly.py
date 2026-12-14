@@ -127,6 +127,11 @@ def assemble(family: str = "heat", n: int = 16, parameters: Mapping[str, float] 
     ``boundary_value`` prescribes temperature or vertical displacement;
     horizontal prescribed displacement is zero.
     """
+    return _assemble(family, n, parameters, boundary)
+
+
+def _assemble(family, n, parameters, boundary, *, load_scales=None):
+    """Optionally retain absolute operand sums for comparing constrained loads."""
     start = perf_counter()
     if family not in FAMILIES:
         raise ValueError(f"family must be one of {FAMILIES}")
@@ -220,6 +225,14 @@ def assemble(family: str = "heat", n: int = 16, parameters: Mapping[str, float] 
         "source": (zero, _readonly(load[free])),
         "boundary_value": (zero, _readonly(-(full_A[free] @ prescribed_unit))),
     }
+    if load_scales is not None:
+        # A constrained row may be close to zero because larger terms cancel.
+        # Only the rebuilt system supplies the scales for portable comparison.
+        load_scales["primary"] = np.abs(full_b[free]) + abs(full_A[free]) @ np.abs(prescribed)
+        load_scales["material"] = abs(material_derivative[free]) @ np.abs(prescribed)
+        load_scales["contrast"] = abs(contrast_derivative[free]) @ np.abs(prescribed)
+        load_scales["source"] = np.abs(load[free])
+        load_scales["boundary_value"] = abs(full_A[free]) @ prescribed_unit
     coordinates = _readonly(mesh.p)
     cells = _readonly(mesh.t.astype(np.int64))
     free = _readonly(free.astype(np.int64))

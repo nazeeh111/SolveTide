@@ -31,7 +31,7 @@ from solvetide.checker import load
 
 result = load("examples/results-v0.1.0/heat-contrast-2.0.json")
 design = load("examples/heat-design.json")
-report = verify_design(result, expected=design)
+report = verify_design(result, expected=design, portable=True)
 print(report["status"], report["reassembly"]["free_dofs"])  # checked 156
 ```
 
@@ -73,6 +73,45 @@ When exporting from Python, pass the same `target` to `Runtime.gradient` and
 `solvetide.artifacts.bundle`. A NumPy target is serialized as ordinary JSON
 numbers. A result paired with another operator, load or objective is refused
 before publication.
+
+### Rechecking a result on another machine
+
+Both `--reassemble` and `--expect` default to exact comparison. A different
+accumulation order can change entries in an otherwise matching assembly.
+[SciPy sums duplicate matrix entries](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.coo_matrix.tocsr.html).
+[Fused multiply-add](https://docs.python.org/3/library/math.html#math.fma)
+and separately rounded products can yield different constrained loads,
+especially where terms nearly cancel.
+
+For a deliberate cross-machine comparison use `--portable` or
+`verify_design(document, portable=True)`. This enables reassembly.
+`reassembly.mode` reports `exact` or `portable`. In portable mode,
+`numeric_differences` lists each affected array, changed entry count, maximum
+absolute and scaled differences and whether the array passed. Structural
+differences still fail and appear under `mismatches`.
+
+The only entries eligible for variation are the assembled stiffness and load
+values and their four derivative pairs. Each value may differ by at most
+eight [binary64 spacings](https://numpy.org/doc/stable/reference/generated/numpy.spacing.html)
+at a scale taken from the **rebuilt** problem. Matrix entries use their own
+magnitude. Each load uses the sum of absolute contributions before cancellation.
+For the primal this is `|f_F| + |K_FD| |g_D|` entrywise. Derivatives use the
+corresponding terms from the [reduced equations](equations.md). A zero scale
+requires exact zero. No global absolute floor is applied.
+
+This fixed compatibility limit allows small changes in how neighboring P1
+elements are accumulated. In controlled reorderings of the three archived
+systems and the documented field edit, observed matrix differences were at
+most two local spacings. The limit leaves room for additional arithmetic
+rounding. It is an empirical policy and supplies no general error guarantee.
+Use exact mode whenever any coefficient change matters.
+
+Both modes require exact declared inputs, mesh and CSR structure, field,
+objective and its derivative. Portable mode recomputes the recorded
+assembly and runtime hashes from the saved operator and load. The original
+arithmetic tests and residual limits still apply. At export, contractions are
+recomputed using the supplied forward field and adjoint before publication.
+Matching objective values alone cannot establish that a gradient is current.
 
 ### Independent numerical control
 
