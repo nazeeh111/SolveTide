@@ -22,12 +22,22 @@ with tempfile.TemporaryDirectory(prefix='solvetide-recipient-') as tmp:
     assert verified['status']=='checked'
     third=Path(tmp)/'elasticity.json'
     run('-m','solvetide','solve','--family','elasticity','--n','10','--boundary','both','--output',str(third))
+    design = Path(tmp) / "design.json"
+    design.write_text(json.dumps({
+        "family": "heat", "n": 12, "target": 0.0, "boundary": "left",
+        "parameters": {"contrast": 2.4, "material": 1, "source": 1, "boundary_value": 0}
+    }))
+    rebuilt = json.loads(run("-m", "solvetide", "verify", str(second), "--expect", str(design)))
+    assert rebuilt["status"] == "checked" and rebuilt["reassembly"]["source"] == "expected"
+    elasticity = json.loads(run("-m", "solvetide", "verify", str(third), "--reassemble"))
+    assert elasticity["status"] == "checked"
     # -I script path deliberately points to installed example app, not checkout.
     optimization=json.loads(run('-c','import design_app,json; print(json.dumps(design_app.optimize(n=12)))'))
     assert optimization['success'] and optimization['direct_checked_objective']<1e-8
     gated=json.loads(run('-c','import design_app,json; print(json.dumps(design_app.optimize(n=8,strategy="learned")))'))
     assert gated['success'] and gated['effective_strategy']=='warm' and not gated['forced_research_policy']
     report={'schema_version':1,'installed':versions,'changed_input_recomputed':True,'independent_check':verified,
+            'reassembled_heat':rebuilt['reassembly'],'reassembled_elasticity':elasticity['reassembly'],
             'elasticity_accepted':True,'external_application_success':optimization['success'],'external_deployment_gate_respected':True,
             'external_objective':optimization['direct_checked_objective'],
             'isolation':'Fresh empty working directory, interpreter -I, installed wheel and separately installed application; no private files or saved caches.'}

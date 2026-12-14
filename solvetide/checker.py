@@ -9,7 +9,10 @@ import argparse
 import hashlib
 import json
 import math
+import stat
 from pathlib import Path
+
+MAX_JSON_BYTES = 32 * 1024 * 1024
 
 
 def digest(document):
@@ -63,9 +66,17 @@ def residual(matrix,x,b,*,transpose=False):
     return {'residual_norm':rnorm,'rhs_norm':bnorm,'backward_error':max(map(abs,r),default=0)/denominator if denominator else 0.0}
 
 
+def residual_limit(rhs_norm, rtol, atol):
+    # Independent summation may introduce a final rounding difference.
+    return finite(max(atol, finite(rtol * rhs_norm)) * (1 + 1e-6))
+
+
 def verify(document):
-    if not isinstance(document,dict):raise ValueError('artifact must be a map')
-    if document.get('schema_version')!=1 or document.get('artifact')!='solvetide-discrete-result':raise ValueError('unsupported artifact')
+    if not isinstance(document, dict):
+        raise ValueError("artifact must be a map")
+    version = document.get("schema_version")
+    if type(version) is not int or version != 1 or document.get("artifact") != "solvetide-discrete-result":
+        raise ValueError("unsupported artifact")
     if document.get('content_sha256')!=digest(document):raise ValueError('content digest mismatch')
     eq=document['equations']
     if not isinstance(eq,dict):raise ValueError('equations must be a map')
@@ -85,9 +96,8 @@ def verify(document):
     if min(rtol,atol)<0 or max(rtol,atol)<=0:raise ValueError('invalid tolerances')
     f=residual(eq['A'],x,b)
     a=residual(eq['A'],adjoint,djdx,transpose=True)
-    # Extra rounding allowance only in checker comparison: fsum may expose a
-    # final rounding difference. Never describe a failed runtime solve as valid.
-    def accepted(r):return r['residual_norm']<=finite(max(atol,finite(rtol*r['rhs_norm']))*(1+1e-6))
+    def accepted(r):
+        return r["residual_norm"] <= residual_limit(r["rhs_norm"], rtol, atol)
     gradient={}
     for name,d in derivatives.items():
         if not isinstance(d,dict):raise ValueError('derivative must be a map')
@@ -104,10 +114,31 @@ def verify(document):
 
 
 def load(path):
-    path=Path(path)
-    if path.stat().st_size>32*1024*1024:raise ValueError('artifact exceeds32MiB')
-    def bad(value):raise ValueError('nonfinite JSON constant')
-    return json.loads(path.read_text(),parse_constant=bad)
+    """Read bounded, unambiguous JSON. Repeated keys can hide design changes."""
+    path = Path(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("regular JSON file required")
+    if info.st_size > MAX_JSON_BYTES:
+        raise ValueError("artifact exceeds 32 MiB")
+    with path.open("rb") as stream:
+        raw = stream.read(info.st_size + 1)
+    if len(raw) != info.st_size:
+        raise ValueError("JSON file changed size while reading")
+
+    def bad(value):
+        raise ValueError("nonfinite JSON constant")
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return result
+
+    try:
+        return json.loads(raw, parse_constant=bad, object_pairs_hook=unique)
+    except RecursionError:
+        raise ValueError("JSON nesting exceeds parser limit") from None
 
 
 def main(argv=None):
@@ -117,7 +148,7 @@ def main(argv=None):
     try:
         report=verify(load(a.artifact));print(json.dumps(report,indent=2,allow_nan=False))
         return 0 if report['status']=='checked' else 3
-    except (ValueError,KeyError,TypeError,OSError,OverflowError) as e:
+    except (ValueError,KeyError,TypeError,OSError,OverflowError,RecursionError) as e:
         print(json.dumps({'status':'invalid','message':str(e)}));return 2
 
 if __name__=='__main__':raise SystemExit(main())

@@ -87,3 +87,24 @@ def test_cleanup_failure_after_publish_reports_complete_output(tmp_path):
         artifacts.save(out,{'value':3})
     assert json.loads(out.read_text())=={'value':3}
     assert len(list(tmp_path.glob('.solvetide-*.tmp')))==1
+
+
+def test_large_result_retries_as_compact_json_before_publication(tmp_path, monkeypatch):
+    out = tmp_path / "result.json"
+    document = {"data": list(range(50))}
+    compact = json.dumps(document, separators=(",", ":")) + "\n"
+    monkeypatch.setattr(artifacts, "MAX_JSON_BYTES", len(compact))
+    artifacts.save(out, document)
+    assert out.read_text() == compact
+    assert json.loads(out.read_bytes()) == document
+    assert list(tmp_path.iterdir()) == [out]
+
+
+def test_oversize_result_never_publishes_and_allows_retry(tmp_path, monkeypatch):
+    out = tmp_path / "result.json"
+    monkeypatch.setattr(artifacts, "MAX_JSON_BYTES", 128)
+    with pytest.raises(ValueError, match="32 MiB"):
+        artifacts.save(out, {"data": list(range(100))})
+    assert list(tmp_path.iterdir()) == []
+    artifacts.save(out, {"ok": True})
+    assert json.loads(out.read_bytes()) == {"ok": True}

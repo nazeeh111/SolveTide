@@ -1,0 +1,12 @@
+{
+  "family": "heat",
+  "n": 12,
+  "boundary": "left",
+  "parameters": {
+    "material": 1.0,
+    "source": 1.0,
+    "boundary_value": 0.1,
+    "contrast": 2.0
+  },
+  "target": 0.0
+}
