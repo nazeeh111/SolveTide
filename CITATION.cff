@@ -7,5 +7,6 @@ type: software
 authors:
   - family-names: Abdul-Hadi
     given-names: Nazeeh
+    orcid: https://orcid.org/0009-0002-8713-2577
 license: MIT
 repository-code: https://github.com/nazeeh111/SolveTide
